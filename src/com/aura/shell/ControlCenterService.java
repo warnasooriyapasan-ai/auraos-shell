@@ -12,12 +12,12 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.TextUtils;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -35,8 +35,11 @@ public class ControlCenterService extends Service implements ShellNotificationSe
     public static final String ACTION_OPEN = "com.aura.shell.ACTION_OPEN_CC";
     public static final String ACTION_CLOSE = "com.aura.shell.ACTION_CLOSE_CC";
 
+    private static final int[] SLEEP_STEPS_MIN = {0, 15, 30, 45, 60};
+
     private WindowManager wm;
     private View topHandleView;
+    private View edgeHandleView;
     private FrameLayout shadeRoot;
     private boolean shadeOpen = false;
 
@@ -45,22 +48,39 @@ public class ControlCenterService extends Service implements ShellNotificationSe
     private final SimpleDateFormat dateFmt = new SimpleDateFormat("EEE, MMM d", Locale.getDefault());
 
     // Live UI refs inside shade
-    private TextView tvTime, tvDate, tvBattery;
-    private TileViews tileWifi, tileBt, tileTorch, tileSound, tileRotate, tileSettings;
+    private TextView tvTime, tvDate, tvBattery, tvSysInfo;
+    private TextView chipTheme, chipRotate, chipEdge;
+    private TileViews tileWifi, tileBt, tileTorch, tileSound, tileSleep, tileSettings;
     private SeekBar sbVolume, sbBright;
     private TextView tvVolPct, tvBrightPct;
-    private LinearLayout mediaBox;
     private TextView tvMediaTitle, tvMediaArtist;
     private ImageView btnMediaPlay;
     private LinearLayout notifContainer;
-    private TextView tvNotifHeader;
+    private TextView tvNotifHeader, btnClearAll;
 
     private final Runnable refreshTicker = new Runnable() {
         @Override
         public void run() {
             if (shadeOpen) {
                 refreshShadeState();
-                handler.postDelayed(this, 1500);
+                handler.postDelayed(this, 1200);
+            }
+        }
+    };
+
+    private final Runnable sleepWatcher = new Runnable() {
+        @Override
+        public void run() {
+            long end = Prefs.getSleepEndMs(ControlCenterService.this);
+            if (end > 0) {
+                long rem = end - System.currentTimeMillis();
+                if (rem <= 0) {
+                    Prefs.setSleepEndMs(ControlCenterService.this, 0L);
+                    ShellNotificationService.pauseOnly(ControlCenterService.this);
+                    if (shadeOpen) refreshToggles();
+                } else {
+                    handler.postDelayed(this, Math.min(10000L, rem + 250L));
+                }
             }
         }
     };
@@ -85,13 +105,15 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         ShellNotificationService.addListener(this);
         attachTopHandle();
+        syncEdgeHandle();
+        scheduleSleepWatcher();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (topHandleView == null) {
-            attachTopHandle();
-        }
+        if (topHandleView == null) attachTopHandle();
+        syncEdgeHandle();
+        scheduleSleepWatcher();
         if (intent != null) {
             String act = intent.getAction();
             if (ACTION_OPEN.equals(act)) {
@@ -107,13 +129,12 @@ public class ControlCenterService extends Service implements ShellNotificationSe
     public void onDestroy() {
         ShellNotificationService.removeListener(this);
         handler.removeCallbacks(refreshTicker);
+        handler.removeCallbacks(sleepWatcher);
         closeShade();
-        if (topHandleView != null && wm != null) {
-            try {
-                wm.removeView(topHandleView);
-            } catch (Throwable ignored) {}
-            topHandleView = null;
-        }
+        removeOverlayView(topHandleView);
+        topHandleView = null;
+        removeOverlayView(edgeHandleView);
+        edgeHandleView = null;
         super.onDestroy();
     }
 
@@ -129,6 +150,32 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private boolean addOverlayView(View view, WindowManager.LayoutParams lp) {
+        if (wm == null || view == null) return false;
+        int[] types = {
+                WindowManager.LayoutParams.TYPE_SYSTEM_ERROR,
+                WindowManager.LayoutParams.TYPE_SYSTEM_ALERT,
+                WindowManager.LayoutParams.TYPE_PHONE
+        };
+        for (int t : types) {
+            lp.type = t;
+            try {
+                wm.addView(view, lp);
+                return true;
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private void removeOverlayView(View view) {
+        if (wm != null && view != null) {
+            try {
+                wm.removeView(view);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void attachTopHandle() {
         if (wm == null || topHandleView != null) return;
         if (!Settings.canDrawOverlays(this)) return;
@@ -137,13 +184,13 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         handle.setBackgroundColor(Color.TRANSPARENT);
 
         View pill = new View(this);
-        pill.setBackground(UiKit.pill(this, 0x55FFFFFF));
+        pill.setBackground(UiKit.pill(this, 0x66FFFFFF));
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                UiKit.dp(this, 42), UiKit.dp(this, 3), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                UiKit.dp(this, 48), UiKit.dp(this, 3), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         plp.topMargin = UiKit.dp(this, 3);
         handle.addView(pill, plp);
 
-        final int swipeThreshold = UiKit.dp(this, 18);
+        final int swipeThreshold = UiKit.dp(this, 14);
         handle.setOnTouchListener(new View.OnTouchListener() {
             float startY;
             boolean triggered;
@@ -162,7 +209,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (!triggered && Math.abs(ev.getRawY() - startY) < UiKit.dp(ControlCenterService.this, 8)) {
+                        if (!triggered && Math.abs(ev.getRawY() - startY) < UiKit.dp(ControlCenterService.this, 10)) {
                             openShade();
                         }
                         return true;
@@ -173,24 +220,103 @@ public class ControlCenterService extends Service implements ShellNotificationSe
 
         int screenW = getResources().getDisplayMetrics().widthPixels;
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                (int) (screenW * 0.48f),
-                UiKit.dp(this, 18),
-                WindowManager.LayoutParams.TYPE_PHONE,
+                (int) (screenW * 0.68f),
+                UiKit.dp(this, 24),
+                WindowManager.LayoutParams.TYPE_SYSTEM_ERROR,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         lp.x = 0;
         lp.y = 0;
 
-        try {
-            wm.addView(handle, lp);
+        if (addOverlayView(handle, lp)) {
             topHandleView = handle;
-        } catch (Throwable ignored) {}
+        }
+    }
+
+    private void syncEdgeHandle() {
+        boolean want = Prefs.isEdgeHandleEnabled(this);
+        if (!want) {
+            removeOverlayView(edgeHandleView);
+            edgeHandleView = null;
+            return;
+        }
+        if (edgeHandleView != null) {
+            // Refresh accent tint on existing edge bar
+            View bar = edgeHandleView.findViewWithTag("edge_bar");
+            if (bar != null) {
+                bar.setBackground(UiKit.pill(this, (UiKit.accent(this) & 0x00FFFFFF) | 0x88000000));
+            }
+            return;
+        }
+        if (wm == null || !Settings.canDrawOverlays(this)) return;
+
+        FrameLayout edge = new FrameLayout(this);
+        edge.setBackgroundColor(Color.TRANSPARENT);
+
+        View bar = new View(this);
+        bar.setTag("edge_bar");
+        bar.setBackground(UiKit.pill(this, (UiKit.accent(this) & 0x00FFFFFF) | 0x88000000));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                UiKit.dp(this, 3), UiKit.dp(this, 44), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        blp.rightMargin = UiKit.dp(this, 2);
+        edge.addView(bar, blp);
+
+        final int swipeX = UiKit.dp(this, 14);
+        edge.setOnTouchListener(new View.OnTouchListener() {
+            float startX;
+            boolean triggered;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                switch (ev.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = ev.getRawX();
+                        triggered = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        if (!triggered && (startX - ev.getRawX()) > swipeX) {
+                            triggered = true;
+                            openShade();
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!triggered && Math.abs(startX - ev.getRawX()) < UiKit.dp(ControlCenterService.this, 8)) {
+                            openShade();
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                UiKit.dp(this, 14),
+                UiKit.dp(this, 68),
+                WindowManager.LayoutParams.TYPE_SYSTEM_ERROR,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
+        lp.x = 0;
+        lp.y = 0;
+
+        if (addOverlayView(edge, lp)) {
+            edgeHandleView = edge;
+        }
     }
 
     private void openShade() {
+        // Always collapse stock Android/Samsung shade immediately so it never clashes
+        SystemController.collapseSystemShade(this);
+        handler.postDelayed(new Runnable() {
+            @Override public void run() { SystemController.collapseSystemShade(ControlCenterService.this); }
+        }, 120);
+
         if (shadeOpen || wm == null) return;
         if (!Settings.canDrawOverlays(this)) return;
 
@@ -209,10 +335,10 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
 
-        LinearLayout content = new LinearLayout(this);
+        final LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         int pad = UiKit.dp(this, 14);
-        content.setPadding(pad, UiKit.dp(this, 24), pad, UiKit.dp(this, 18));
+        content.setPadding(pad, UiKit.dp(this, 28), pad, UiKit.dp(this, 16));
 
         // --- Header ---
         LinearLayout header = new LinearLayout(this);
@@ -228,7 +354,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         leftHead.addView(tvDate);
         header.addView(leftHead, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        tvBattery = UiKit.label(this, "100%", 12, UiKit.MINT, true);
+        tvBattery = UiKit.label(this, "100%", 11, UiKit.MINT, true);
         tvBattery.setBackground(UiKit.pill(this, UiKit.MINT_BG));
         tvBattery.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 5), UiKit.dp(this, 10), UiKit.dp(this, 5));
         LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(
@@ -236,17 +362,55 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         batLp.rightMargin = UiKit.dp(this, 8);
         header.addView(tvBattery, batLp);
 
-        TextView btnClose = UiKit.label(this, "✕", 16, UiKit.TEXT_PRIMARY, true);
-        btnClose.setGravity(Gravity.CENTER);
-        btnClose.setBackground(UiKit.pill(this, UiKit.SURFACE_ELEV));
+        ImageView btnClose = makeIconCircleBtn(Icons.CLOSE, UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY);
         btnClose.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                closeShade();
-            }
+            @Override public void onClick(View v) { closeShade(); }
         });
         header.addView(btnClose, new LinearLayout.LayoutParams(UiKit.dp(this, 36), UiKit.dp(this, 36)));
         content.addView(header);
+
+        // --- Compact Customization Chip Row (Theme • Rotate • Edge Pill) ---
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        crLp.topMargin = UiKit.dp(this, 10);
+
+        chipTheme = makeChip("Theme: Lavender");
+        chipRotate = makeChip("Rotate: Lock");
+        chipEdge = makeChip("Edge: On");
+
+        chipTheme.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Prefs.cycleTheme(ControlCenterService.this);
+                syncEdgeHandle();
+                refreshShadeState();
+            }
+        });
+        chipRotate.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                SystemController.toggleAutoRotate(ControlCenterService.this);
+                refreshToggles();
+            }
+        });
+        chipEdge.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Prefs.toggleEdgeHandle(ControlCenterService.this);
+                syncEdgeHandle();
+                refreshToggles();
+            }
+        });
+
+        LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        chLp.rightMargin = UiKit.dp(this, 6);
+        chipRow.addView(chipTheme, chLp);
+        chipRow.addView(chipRotate, copyLp(chLp));
+        chipRow.addView(chipEdge, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        content.addView(chipRow, crLp);
 
         // --- 2x3 Material You Quick Toggle Grid ---
         LinearLayout row1 = makeTileRow();
@@ -259,15 +423,15 @@ public class ControlCenterService extends Service implements ShellNotificationSe
 
         LinearLayout row2 = makeTileRow();
         tileSound = makeTile("Sound", "Normal", Icons.SOUND);
-        tileRotate = makeTile("Rotate", "Locked", Icons.ROTATE);
+        tileSleep = makeTile("Sleep", "Off", Icons.TIMER);
         tileSettings = makeTile("Settings", "System", Icons.SETTINGS);
         addTileToRow(row2, tileSound.root, false);
-        addTileToRow(row2, tileRotate.root, false);
+        addTileToRow(row2, tileSleep.root, false);
         addTileToRow(row2, tileSettings.root, true);
 
         LinearLayout.LayoutParams rowLp1 = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp1.topMargin = UiKit.dp(this, 14);
+        rowLp1.topMargin = UiKit.dp(this, 10);
         content.addView(row1, rowLp1);
 
         LinearLayout.LayoutParams rowLp2 = new LinearLayout.LayoutParams(
@@ -311,15 +475,13 @@ public class ControlCenterService extends Service implements ShellNotificationSe
             @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
         btnVolDown.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
+            @Override public void onClick(View v) {
                 SystemController.stepMediaVolume(ControlCenterService.this, -1);
                 updateVolLabel();
             }
         });
         btnVolUp.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
+            @Override public void onClick(View v) {
                 SystemController.stepMediaVolume(ControlCenterService.this, 1);
                 updateVolLabel();
             }
@@ -369,7 +531,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         content.addView(brCard, copyLp(cardLp));
 
         // --- Mini Now-Playing Bar ---
-        mediaBox = makeCard();
+        LinearLayout mediaBox = makeCard();
         LinearLayout mediaRow = new LinearLayout(this);
         mediaRow.setOrientation(LinearLayout.HORIZONTAL);
         mediaRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -379,7 +541,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         tvMediaTitle = UiKit.label(this, "Nothing playing", 13, UiKit.TEXT_PRIMARY, true);
         tvMediaTitle.setSingleLine(true);
         tvMediaTitle.setEllipsize(TextUtils.TruncateAt.END);
-        tvMediaArtist = UiKit.label(this, "Open PipePipe or Harmony", 11, UiKit.TEXT_SECONDARY, false);
+        tvMediaArtist = UiKit.label(this, "Tap play to resume", 11, UiKit.TEXT_SECONDARY, false);
         tvMediaArtist.setSingleLine(true);
         tvMediaArtist.setEllipsize(TextUtils.TruncateAt.END);
         mText.addView(tvMediaTitle);
@@ -387,7 +549,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         mediaRow.addView(mText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         ImageView btnPrev = makeIconCircleBtn(Icons.PREV, UiKit.SURFACE_PRESS, UiKit.TEXT_PRIMARY);
-        btnMediaPlay = makeIconCircleBtn(Icons.PLAY, UiKit.ACCENT, 0xFF0A0614);
+        btnMediaPlay = makeIconCircleBtn(Icons.PLAY, UiKit.accent(this), 0xFF0A0614);
         ImageView btnNext = makeIconCircleBtn(Icons.NEXT, UiKit.SURFACE_PRESS, UiKit.TEXT_PRIMARY);
 
         btnPrev.setOnClickListener(new View.OnClickListener() {
@@ -412,9 +574,9 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         LinearLayout notifHead = new LinearLayout(this);
         notifHead.setGravity(Gravity.CENTER_VERTICAL);
         tvNotifHeader = UiKit.label(this, "NOTIFICATIONS", 10, UiKit.TEXT_SECONDARY, true);
-        TextView btnClearAll = UiKit.label(this, "Clear all", 11, UiKit.ACCENT, true);
-        btnClearAll.setPadding(UiKit.dp(this, 8), UiKit.dp(this, 4), UiKit.dp(this, 8), UiKit.dp(this, 4));
-        btnClearAll.setBackground(UiKit.pill(this, UiKit.SURFACE_ELEV));
+        btnClearAll = UiKit.label(this, "Clear all", 11, UiKit.accent(this), true);
+        btnClearAll.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 4), UiKit.dp(this, 10), UiKit.dp(this, 4));
+        btnClearAll.setBackground(UiKit.ripplePill(this, UiKit.SURFACE_ELEV));
         btnClearAll.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { ShellNotificationService.clearAllNotifications(); }
         });
@@ -422,7 +584,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         notifHead.addView(btnClearAll);
         LinearLayout.LayoutParams nhLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        nhLp.topMargin = UiKit.dp(this, 14);
+        nhLp.topMargin = UiKit.dp(this, 12);
         nhLp.bottomMargin = UiKit.dp(this, 6);
         content.addView(notifHead, nhLp);
 
@@ -430,10 +592,16 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         notifContainer.setOrientation(LinearLayout.VERTICAL);
         content.addView(notifContainer);
 
+        // --- System Info Strip (RAM + Storage) ---
+        tvSysInfo = UiKit.label(this, "", 10, UiKit.TEXT_MUTED, true);
+        tvSysInfo.setGravity(Gravity.CENTER);
+        tvSysInfo.setPadding(0, UiKit.dp(this, 8), 0, UiKit.dp(this, 2));
+        content.addView(tvSysInfo);
+
         // --- Bottom Swipe/Tap Dismiss Handle ---
         LinearLayout dismissBar = new LinearLayout(this);
         dismissBar.setGravity(Gravity.CENTER);
-        dismissBar.setPadding(0, UiKit.dp(this, 18), 0, UiKit.dp(this, 10));
+        dismissBar.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 10));
         View handlePill = new View(this);
         handlePill.setBackground(UiKit.pill(this, 0x66FFFFFF));
         dismissBar.addView(handlePill, new LinearLayout.LayoutParams(UiKit.dp(this, 64), UiKit.dp(this, 5)));
@@ -449,19 +617,28 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_PHONE,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                WindowManager.LayoutParams.TYPE_SYSTEM_ERROR,
+                WindowManager.LayoutParams.FLAG_FULLSCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP;
 
-        try {
-            wm.addView(shadeRoot, lp);
+        if (addOverlayView(shadeRoot, lp)) {
             shadeOpen = true;
             refreshShadeState();
+            // Smooth Material slide-down & fade-in animation
+            content.setAlpha(0f);
+            content.setTranslationY(-UiKit.dp(this, 28));
+            content.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(180)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
             handler.removeCallbacks(refreshTicker);
-            handler.postDelayed(refreshTicker, 1500);
-        } catch (Throwable ignored) {
+            handler.postDelayed(refreshTicker, 1200);
+        } else {
             shadeRoot = null;
             shadeOpen = false;
         }
@@ -469,13 +646,41 @@ public class ControlCenterService extends Service implements ShellNotificationSe
 
     private void closeShade() {
         handler.removeCallbacks(refreshTicker);
-        if (shadeRoot != null && wm != null) {
-            try {
-                wm.removeView(shadeRoot);
-            } catch (Throwable ignored) {}
+        if (shadeRoot != null) {
+            removeOverlayView(shadeRoot);
             shadeRoot = null;
         }
         shadeOpen = false;
+    }
+
+    private void cycleSleepTimer() {
+        long curEnd = Prefs.getSleepEndMs(this);
+        long remMin = curEnd > 0 ? Math.max(0, (curEnd - System.currentTimeMillis() + 59999L) / 60000L) : 0;
+        int nextMin = SLEEP_STEPS_MIN[1];
+        if (remMin > 0) {
+            nextMin = 0;
+            for (int step : SLEEP_STEPS_MIN) {
+                if (step > remMin + 1) {
+                    nextMin = step;
+                    break;
+                }
+            }
+        }
+        if (nextMin == 0) {
+            Prefs.setSleepEndMs(this, 0L);
+        } else {
+            Prefs.setSleepEndMs(this, System.currentTimeMillis() + (nextMin * 60000L));
+        }
+        scheduleSleepWatcher();
+        refreshToggles();
+    }
+
+    private void scheduleSleepWatcher() {
+        handler.removeCallbacks(sleepWatcher);
+        long end = Prefs.getSleepEndMs(this);
+        if (end > 0) {
+            handler.postDelayed(sleepWatcher, 1000);
+        }
     }
 
     private void wireTileClicks() {
@@ -529,11 +734,10 @@ public class ControlCenterService extends Service implements ShellNotificationSe
             }
         });
 
-        tileRotate.root.setOnClickListener(new View.OnClickListener() {
+        tileSleep.root.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                SystemController.toggleAutoRotate(ControlCenterService.this);
-                refreshToggles();
+                cycleSleepTimer();
             }
         });
 
@@ -562,6 +766,14 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         int pct = SystemController.getBatteryPercent(this);
         tvBattery.setText((SystemController.isCharging(this) ? "CHG " : "BAT ") + pct + "%");
 
+        int acc = UiKit.accent(this);
+        btnMediaPlay.setBackground(UiKit.ripplePill(this, acc));
+        btnClearAll.setTextColor(acc);
+
+        String ram = SystemController.getRamSummary(this);
+        String st = SystemController.getStorageSummary();
+        tvSysInfo.setText(ram + "   •   " + st);
+
         refreshToggles();
         updateVolLabel();
         updateBrightLabel();
@@ -569,11 +781,33 @@ public class ControlCenterService extends Service implements ShellNotificationSe
     }
 
     private void refreshToggles() {
+        if (!shadeOpen) return;
+        int acc = UiKit.accent(this);
+        int accBg = UiKit.accentBg(this);
+        int accOn = UiKit.accentOn(this);
+
+        // Chips
+        String themeName = Prefs.THEME_NAMES[Prefs.getThemeIndex(this)];
+        chipTheme.setText("● " + themeName);
+        chipTheme.setTextColor(accOn);
+        chipTheme.setBackground(UiKit.rippleCard(this, accBg, (acc & 0x55FFFFFF) | 0x44000000, 999));
+
+        boolean rot = SystemController.isAutoRotate(this);
+        chipRotate.setText(rot ? "Rotate: Auto" : "Rotate: Lock");
+        chipRotate.setTextColor(rot ? accOn : UiKit.TEXT_SECONDARY);
+        chipRotate.setBackground(UiKit.rippleCard(this, rot ? accBg : UiKit.SURFACE, UiKit.BORDER, 999));
+
+        boolean edge = Prefs.isEdgeHandleEnabled(this);
+        chipEdge.setText(edge ? "Edge: On" : "Edge: Off");
+        chipEdge.setTextColor(edge ? UiKit.MINT : UiKit.TEXT_SECONDARY);
+        chipEdge.setBackground(UiKit.rippleCard(this, edge ? UiKit.MINT_BG : UiKit.SURFACE, UiKit.BORDER, 999));
+
+        // 2x3 Grid
         boolean wifi = SystemController.isWifiEnabled(this);
-        styleTile(tileWifi, wifi, wifi ? SystemController.getWifiSsid(this) : "Off", UiKit.ACCENT_BG, UiKit.ACCENT_ON);
+        styleTile(tileWifi, wifi, wifi ? SystemController.getWifiSsid(this) : "Off", accBg, accOn);
 
         boolean bt = SystemController.isBluetoothEnabled();
-        styleTile(tileBt, bt, bt ? "On" : "Off", UiKit.ACCENT_BG, UiKit.ACCENT_ON);
+        styleTile(tileBt, bt, bt ? "On" : "Off", accBg, accOn);
 
         boolean torch = SystemController.isTorchOn();
         styleTile(tileTorch, torch, torch ? "On" : "Off", 0xFF3E3114, UiKit.AMBER);
@@ -583,8 +817,11 @@ public class ControlCenterService extends Service implements ShellNotificationSe
                 : (ringer == AudioManager.RINGER_MODE_VIBRATE ? "Vibrate" : "Silent");
         styleTile(tileSound, ringer == AudioManager.RINGER_MODE_NORMAL, rLabel, UiKit.MINT_BG, UiKit.MINT);
 
-        boolean rot = SystemController.isAutoRotate(this);
-        styleTile(tileRotate, rot, rot ? "Auto" : "Portrait", UiKit.ACCENT_BG, UiKit.ACCENT_ON);
+        long sleepEnd = Prefs.getSleepEndMs(this);
+        long remMs = sleepEnd > 0 ? sleepEnd - System.currentTimeMillis() : 0;
+        boolean sleepOn = remMs > 0;
+        String sleepSub = sleepOn ? (((remMs + 59999L) / 60000L) + "m left") : "Off";
+        styleTile(tileSleep, sleepOn, sleepSub, accBg, accOn);
 
         styleTile(tileSettings, false, "Open", UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY);
     }
@@ -592,12 +829,12 @@ public class ControlCenterService extends Service implements ShellNotificationSe
     private void styleTile(TileViews tv, boolean active, String sub, int activeBg, int activeFg) {
         tv.sub.setText(sub);
         if (active) {
-            tv.root.setBackground(UiKit.card(this, activeBg, activeFg & 0x55FFFFFF | 0x44000000, 16));
+            tv.root.setBackground(UiKit.rippleCard(this, activeBg, (activeFg & 0x55FFFFFF) | 0x44000000, 16));
             tv.icon.setImageDrawable(Icons.of(this, tv.iconType, activeFg, 20));
             tv.title.setTextColor(UiKit.TEXT_PRIMARY);
             tv.sub.setTextColor(activeFg);
         } else {
-            tv.root.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 16));
+            tv.root.setBackground(UiKit.rippleCard(this, UiKit.SURFACE, UiKit.BORDER, 16));
             tv.icon.setImageDrawable(Icons.of(this, tv.iconType, UiKit.TEXT_SECONDARY, 20));
             tv.title.setTextColor(UiKit.TEXT_PRIMARY);
             tv.sub.setTextColor(UiKit.TEXT_MUTED);
@@ -640,11 +877,12 @@ public class ControlCenterService extends Service implements ShellNotificationSe
                     ShellNotificationService.isConnected() ? "All clear" : "Grant Notification Access for live alerts",
                     12, UiKit.TEXT_MUTED, false);
             empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0, UiKit.dp(this, 10), 0, UiKit.dp(this, 6));
+            empty.setPadding(0, UiKit.dp(this, 8), 0, UiKit.dp(this, 4));
             notifContainer.addView(empty);
             return;
         }
         int shown = 0;
+        int acc = UiKit.accent(this);
         for (final ShellNotificationService.NotifItem item : list) {
             if (shown++ >= 6) break;
             LinearLayout card = makeCard();
@@ -654,7 +892,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
 
             LinearLayout col = new LinearLayout(this);
             col.setOrientation(LinearLayout.VERTICAL);
-            TextView app = UiKit.label(this, item.appName, 10, UiKit.ACCENT, true);
+            TextView app = UiKit.label(this, item.appName, 10, acc, true);
             TextView title = UiKit.label(this, item.title, 12, UiKit.TEXT_PRIMARY, true);
             title.setSingleLine(true);
             title.setEllipsize(TextUtils.TruncateAt.END);
@@ -676,8 +914,9 @@ public class ControlCenterService extends Service implements ShellNotificationSe
             row.addView(col, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
             if (item.clearable) {
-                TextView x = UiKit.label(this, "✕", 12, UiKit.TEXT_MUTED, true);
-                x.setGravity(Gravity.CENTER);
+                ImageView x = new ImageView(this);
+                x.setScaleType(ImageView.ScaleType.CENTER);
+                x.setImageDrawable(Icons.of(this, Icons.CLOSE, UiKit.TEXT_MUTED, 14));
                 x.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) { ShellNotificationService.dismissNotification(item.key); }
                 });
@@ -689,6 +928,15 @@ public class ControlCenterService extends Service implements ShellNotificationSe
             nlp.bottomMargin = UiKit.dp(this, 6);
             notifContainer.addView(card, nlp);
         }
+    }
+
+    private TextView makeChip(String text) {
+        TextView tv = UiKit.label(this, text, 10, UiKit.TEXT_SECONDARY, true);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setPadding(UiKit.dp(this, 8), UiKit.dp(this, 6), UiKit.dp(this, 8), UiKit.dp(this, 6));
+        tv.setBackground(UiKit.rippleCard(this, UiKit.SURFACE, UiKit.BORDER, 999));
+        return tv;
     }
 
     private LinearLayout makeTileRow() {
@@ -705,7 +953,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
         tv.root.setGravity(Gravity.CENTER_VERTICAL);
         int p = UiKit.dp(this, 10);
         tv.root.setPadding(p, UiKit.dp(this, 9), p, UiKit.dp(this, 9));
-        tv.root.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 16));
+        tv.root.setBackground(UiKit.rippleCard(this, UiKit.SURFACE, UiKit.BORDER, 16));
 
         tv.icon = new ImageView(this);
         tv.icon.setImageDrawable(Icons.of(this, iconType, UiKit.TEXT_SECONDARY, 20));
@@ -741,7 +989,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
     private ImageView makeIconCircleBtn(int iconType, int bg, int fg) {
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER);
-        iv.setBackground(UiKit.pill(this, bg));
+        iv.setBackground(UiKit.ripplePill(this, bg));
         iv.setImageDrawable(Icons.of(this, iconType, fg, 18));
         return iv;
     }
@@ -749,7 +997,7 @@ public class ControlCenterService extends Service implements ShellNotificationSe
     private TextView makeCircleBtn(String glyph, int bg, int fg) {
         TextView b = UiKit.label(this, glyph, 16, fg, true);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(UiKit.pill(this, bg));
+        b.setBackground(UiKit.ripplePill(this, bg));
         return b;
     }
 

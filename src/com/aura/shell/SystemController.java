@@ -1,5 +1,6 @@
 package com.aura.shell;
 
+import android.app.ActivityManager;
 import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 import android.content.Intent;
@@ -11,14 +12,34 @@ import android.media.AudioManager;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
+import android.os.Environment;
+import android.os.StatFs;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.KeyEvent;
+
+import java.lang.reflect.Method;
+import java.util.Locale;
 
 public final class SystemController {
 
     private static boolean torchOn = false;
     private static Camera legacyCamera = null;
+
+    public static void collapseSystemShade(Context ctx) {
+        try {
+            ctx.sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
+        } catch (Throwable ignored) {}
+        try {
+            Object sb = ctx.getSystemService("statusbar");
+            if (sb != null) {
+                Class<?> cls = Class.forName("android.app.StatusBarManager");
+                Method m = cls.getMethod("collapsePanels");
+                m.setAccessible(true);
+                m.invoke(sb);
+            }
+        } catch (Throwable ignored) {}
+    }
 
     public static int getMediaVolume(Context ctx) {
         AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
@@ -149,7 +170,6 @@ public final class SystemController {
                 }
             }
         } catch (Throwable ignored) {
-            // Fallback to legacy Camera API on Spreadtrum HAL
             try {
                 if (target) {
                     legacyCamera = Camera.open();
@@ -237,5 +257,31 @@ public final class SystemController {
             }
         } catch (Throwable ignored) {}
         return false;
+    }
+
+    public static String getRamSummary(Context ctx) {
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                long availMb = mi.availMem / (1024L * 1024L);
+                long totalMb = mi.totalMem / (1024L * 1024L);
+                return "RAM " + availMb + "/" + totalMb + " MB";
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    public static String getStorageSummary() {
+        try {
+            StatFs sf = new StatFs(Environment.getDataDirectory().getPath());
+            long avail = sf.getAvailableBytes();
+            if (avail >= 1024L * 1024L * 1024L) {
+                return String.format(Locale.US, "%.1f GB free", avail / (1024.0 * 1024.0 * 1024.0));
+            }
+            return (avail / (1024L * 1024L)) + " MB free";
+        } catch (Throwable ignored) {}
+        return "";
     }
 }

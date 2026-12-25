@@ -1,6 +1,6 @@
 # AuraOS — Ultra-Lightweight Material You Dark Shell for Legacy Android
 
-**AuraOS** (`com.aura.shell`) is a **~41 KB** native Android OS shell built from scratch in pure Java + Android Views to transform older, low-RAM Android 6.0+ devices (tested on a **Samsung Galaxy J1 Mini Prime `SM-J106H`**, Android 6.0.1, Spreadtrum `sc8830`, 1 GB RAM, 480×800 display) into a fast, modern **Pure OLED Black / Material You Dark** music player and minimalist phone—**without root, custom ROMs, or heavy frameworks**.
+**AuraOS** (`com.aura.shell`) is a **~49 KB** native Android OS shell built from scratch in pure Java + Android Views to transform older, low-RAM Android 6.0+ devices (tested on a **Samsung Galaxy J1 Mini Prime `SM-J106H`**, Android 6.0.1, Spreadtrum `sc8830`, 1 GB RAM, 480×800 display) into a fast, modern **Pure OLED Black / Material You Dark** music player and minimalist phone—**without root, custom ROMs, or heavy frameworks**.
 
 ---
 
@@ -9,6 +9,18 @@
 | Home & Music Deck | Global Dark Control Center | Built-In Dark Dialer |
 | :---: | :---: | :---: |
 | ![AuraOS Home](docs/home.png) | ![AuraOS Control Center](docs/control-center.png) | ![AuraOS Dialer](docs/dialer.png) |
+
+---
+
+## What's New in `v1.1.0`
+
+* **Fixed Stock Shade Conflict:** Upgraded the top trigger handle and Control Center overlay to `TYPE_SYSTEM_ERROR` (above `TYPE_STATUS_BAR` on Android 6.0.1) + automatic `StatusBarManager.collapsePanels()` / `ACTION_CLOSE_SYSTEM_DIALOGS`, preventing Samsung's stock Quick Settings panel from opening alongside AuraOS.
+* **Right-Edge One-Handed Handle:** Subtle translucent accent bar on the right screen edge (toggleable via **Edge: On/Off** in Control Center) — swipe left or tap from any app to open Control Center without touching the top edge at all.
+* **Live App Install/Uninstall Sync:** Registered dynamic `PACKAGE_ADDED` / `PACKAGE_REMOVED` / `PACKAGE_CHANGED` / `PACKAGE_REPLACED` receivers + `onResume` refresh + automatic pin pruning, so uninstalled apps vanish immediately from both Home Quick Launch and the Apps drawer.
+* **Customizable Quick Launch & Long-Press Menu:** Long-press any app (on Home or Apps) to **Pin / Unpin to Home**, open **App Info**, or **Uninstall** directly.
+* **5 Live Material You Accent Themes:** Tap the theme chip in Control Center to switch live between **Lavender**, **Mint**, **Ocean**, **Rose**, and **Amber** (synced across Home, Control Center, and Edge Handle).
+* **Built-In Sleep Timer:** Cycle `Off → 15m → 30m → 45m → 60m` in Control Center to automatically pause music playback when the countdown finishes (live countdown badge also shown on Home).
+* **Material Ripples, Animations & System Info:** Native `RippleDrawable` touch feedback across all tiles, cards, and dialer keys, smooth Control Center slide-in animation, and a live **RAM + Storage free** footer strip.
 
 ---
 
@@ -21,7 +33,7 @@ Many older budget phones (especially Spreadtrum-based Samsung devices like the G
 * **Worn-out physical buttons** (e.g., broken volume rockers).
 
 Instead of attempting an unstable custom ROM port, AuraOS replaces the entire day-to-day user experience with a single zero-dependency native APK:
-* **APK Size:** ~41 KB
+* **APK Size:** ~49 KB
 * **Memory Footprint:** ~23 MB total PSS (~14.6 MB private dirty)
 * **Dependencies:** None (no Flutter, no Jetpack Compose, no AndroidX, no Google Play Services)
 * **Icons:** 100% custom `Canvas`-drawn vector icons (`Icons.java`) for razor-sharp rendering on legacy Android fonts
@@ -32,36 +44,36 @@ Instead of attempting an unstable custom ROM port, AuraOS replaces the entire da
 
 ### 1. Full-Screen Material You Dark Home Screen (`MainActivity`)
 * **Immersive Fullscreen:** Hides legacy Android 6 status bars and displays a sleek custom top bar (time, Wi-Fi/Bluetooth status, and charging/battery pill).
-* **Live Now-Playing Music Deck:** Connects to Android's `MediaSessionManager` via `ShellNotificationService` to display live rounded album art, track title, artist, active player badge, and **Previous / Play-Pause / Next** controls (works with YMusic, NewPipe, PipePipe, Harmony Music, and any standard media player).
+* **Live Now-Playing Music Deck:** Connects to Android's `MediaSessionManager` via `ShellNotificationService` to display live rounded album art, track title, artist, active player badge, Sleep Timer badge, and **Previous / Play-Pause / Next** controls (works with YMusic, NewPipe, PipePipe, Harmony Music, and any standard media player).
 * **Inline Media Volume Bar:** Built-in mint-accent slider + `−` / `+` buttons right on the Home screen—ideal for devices with broken physical volume keys.
-* **Quick Launch Grid:** Automatically prioritizes your music & utility apps (`YMusic`, `PipePipe`, `Harmony Music`, `NewPipe`, `FM Radio`, `Settings`).
+* **Customizable Quick Launch Grid:** Automatically adapts to installed apps and supports pinning/unpinning any app via long-press.
 
 ### 2. Global Dark Control Center Overlay (`ControlCenterService`)
-* **Accessible from *any* app:** Swipe down from (or tap) the subtle top-center pill handle anywhere on the phone to pull open a Pure OLED Black Material You shade instead of the bright stock Android 6 Quick Settings panel.
+* **Accessible from *any* app:** Swipe down from the **top-center pill** OR swipe left from the **right-edge accent bar** anywhere on the phone to pull open the Pure OLED Black Material You shade without triggering the stock OS shade.
+* **Quick Chips:** Live **Accent Theme** switcher (`Lavender` / `Mint` / `Ocean` / `Rose` / `Amber`), **Rotate** (`Auto` / `Lock`), and **Edge Handle** (`On` / `Off`).
 * **6 Custom Vector Pill Toggles:**
   * **Wi-Fi** — Tap to toggle on/off; **long-press** to open Wi-Fi networks.
   * **Bluetooth** — Tap to toggle on/off; **long-press** to open Bluetooth settings.
   * **Torch** — Toggles LED flashlight (`CameraManager.setTorchMode` with legacy `Camera` fallback).
   * **Sound** — Cycles `Ring` → `Vibrate` → `Silent`.
-  * **Rotate** — Toggles Auto-Rotate / Portrait lock.
+  * **Sleep** — Sleep Timer (`Off → 15m → 30m → 45m → 60m`) that automatically pauses music.
   * **Settings** — Opens system Settings.
 * **Global Media Volume & Brightness Sliders:** Adjust music volume and screen brightness from inside any app.
-* **Mini Now-Playing Bar:** Control playback without leaving your current screen.
-* **Live Dark Notification Cards:** View, tap-to-open, dismiss individual alerts, or tap **Clear all**.
+* **Mini Now-Playing Bar, Live Dark Notification Cards & RAM/Storage Footer:** Control playback, view/dismiss notifications, and monitor free RAM & storage at a glance.
 
 ### 3. Searchable App Drawer & Built-In Dark Phone Dialer
-* **Apps Tab:** Clean, dark, searchable list of all installed launchable apps (loaded asynchronously so startup is instant).
-* **Phone Tab:** Pure OLED Black Material You numeric keypad (`1–9`, `*`, `0/+`, `#`) with backspace, Contacts shortcut, and one-tap **Call** button.
+* **Apps Tab:** Clean, dark, searchable list of all installed launchable apps with `PINNED` badges and long-press actions (`Pin/Unpin`, `App Info`, `Uninstall`). Automatically updates on install/uninstall.
+* **Phone Tab:** Pure OLED Black Material You numeric keypad (`1–9`, `*`, `0/+`, `#`) with Material ripple keys, backspace, Contacts shortcut, and one-tap **Call** button.
 
 ---
 
 ## Installation & Setup (No Root Required)
 
 ### 1. Download & Install the APK
-Download `AuraOS-v1.0.0.apk` from the **[Releases](../../releases)** page, connect your phone with **USB Debugging** enabled, and install via ADB:
+Download `AuraOS-v1.1.0.apk` from the **[Releases](../../releases)** page, connect your phone with **USB Debugging** enabled, and install via ADB:
 
 ```bash
-adb install -r -g AuraOS-v1.0.0.apk
+adb install -r -g AuraOS-v1.1.0.apk
 ```
 
 ### 2. Grant Special Permissions via ADB
@@ -115,8 +127,11 @@ adb shell settings put system sound_effects_enabled 0
 
 | Action | Gesture / Control |
 | :--- | :--- |
-| **Open Dark Control Center (anywhere)** | Swipe down from or tap the **top-center pill** |
+| **Open Dark Control Center (anywhere)** | Swipe down from the **top-center pill**, or swipe left on the **right-edge accent bar** |
 | **Close Control Center** | Press **Back**, tap **`✕`**, or tap the bottom handle |
+| **Switch Accent Color** | Tap the **● Theme** chip at the top of Control Center (`Lavender / Mint / Ocean / Rose / Amber`) |
+| **Set Music Sleep Timer** | Tap the **Sleep** tile in Control Center (`15m / 30m / 45m / 60m / Off`) |
+| **Pin / Uninstall Any App** | **Long-press** any app tile on Home or row in Apps |
 | **Change Volume (broken volume keys)** | Use the mint slider / `−` `+` on **Home** or inside the **Control Center** |
 | **Open Wi-Fi / Bluetooth network list** | **Long-press** the Wi-Fi or Bluetooth tile in Control Center |
 | **Switch between Home / Apps / Phone** | Tap the floating **bottom navigation pill** |
@@ -128,17 +143,18 @@ adb shell settings put system sound_effects_enabled 0
 
 ```text
 modern-shell/
-├── AndroidManifest.xml                  # Permissions, Home launcher, Services, BootReceiver
+├── AndroidManifest.xml                  # Permissions (inc. EXPAND_STATUS_BAR), Home launcher, Services
 ├── build.sh                             # Fast 2-second CLI build script (no Gradle needed)
 ├── res/values/styles.xml                # Pure black fullscreen Material theme
 ├── docs/                                # Device screenshots
 └── src/com/aura/shell/
-    ├── MainActivity.java                # Immersive Home, Music Deck, Volume Bar, Apps, Dark Dialer
-    ├── ControlCenterService.java        # Global WindowManager Dark Control Center & Top Handle
+    ├── MainActivity.java                # Immersive Home, Music Deck, Volume Bar, Dynamic Apps, Dark Dialer
+    ├── ControlCenterService.java        # Global TYPE_SYSTEM_ERROR Control Center, Top + Edge Handles, Sleep Timer
     ├── ShellNotificationService.java    # MediaSession & NotificationListener bridge
-    ├── SystemController.java            # AudioManager, Brightness, Wi-Fi, BT, Torch, Battery helpers
+    ├── SystemController.java            # AudioManager, Brightness, Wi-Fi, BT, Torch, Shade Collapse, RAM/Storage
+    ├── Prefs.java                       # SharedPreferences for Accent Theme, Pinned Apps, Edge Handle, Sleep Timer
     ├── Icons.java                       # Custom Canvas vector icons (zero bitmap/emoji bloat)
-    ├── UiKit.java                       # Material You Dark OLED palette & rounded drawable helpers
+    ├── UiKit.java                       # Dynamic Material You Dark OLED palette & RippleDrawable helpers
     └── BootReceiver.java                # Auto-starts ControlCenterService on reboot
 ```
 

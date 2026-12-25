@@ -23,6 +23,8 @@ public final class Icons {
     public static final int NEXT = 10;
     public static final int PHONE = 11;
     public static final int MUSIC = 12;
+    public static final int TIMER = 13;
+    public static final int CLOSE = 14;
 
     public static Drawable of(Context ctx, int type, int color, int sizeDp) {
         return new VectorIcon(type, color, UiKit.dp(ctx, sizeDp));
@@ -188,6 +190,18 @@ public final class Icons {
                     c.drawLine(10.4f*u, 17*u, 10.4f*u, 6.5f*u, stroke);
                     c.drawLine(18.9f*u, 15.5f*u, 18.9f*u, 5*u, stroke);
                     c.drawLine(10.4f*u, 6.5f*u, 18.9f*u, 5*u, stroke);
+                    break;
+                }
+                case TIMER: {
+                    c.drawLine(9.5f*u, 3.5f*u, 14.5f*u, 3.5f*u, stroke);
+                    c.drawCircle(12*u, 13.5f*u, 7.2f*u, stroke);
+                    c.drawLine(12*u, 13.5f*u, 12*u, 9.5f*u, stroke);
+                    c.drawLine(12*u, 13.5f*u, 15.2f*u, 15.2f*u, stroke);
+                    break;
+                }
+                case CLOSE: {
+                    c.drawLine(6.5f*u, 6.5f*u, 17.5f*u, 17.5f*u, stroke);
+                    c.drawLine(17.5f*u, 6.5f*u, 6.5f*u, 17.5f*u, stroke);
                     break;
                 }
             }

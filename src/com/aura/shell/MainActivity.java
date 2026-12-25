@@ -1,18 +1,24 @@
 package com.aura.shell;
 
 import android.app.Activity;
+import android.app.Dialog;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.ContactsContract;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -21,6 +27,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewOutlineProvider;
+import android.view.Window;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -34,8 +41,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 public class MainActivity extends Activity implements ShellNotificationService.Listener {
 
@@ -59,7 +68,8 @@ public class MainActivity extends Activity implements ShellNotificationService.L
     private int currentTab = 0;
 
     // Home widgets
-    private TextView tvHeroClock, tvHeroDate;
+    private TextView tvHeroClock, tvHeroDate, tvSleepBadge;
+    private FrameLayout artWrap;
     private ImageView ivArt, ivArtFallback, btnPlayPause;
     private TextView tvTrackTitle, tvTrackArtist, tvTrackApp;
     private SeekBar sbHomeVol;
@@ -70,16 +80,35 @@ public class MainActivity extends Activity implements ShellNotificationService.L
     private LinearLayout appListContainer;
     private EditText etSearch;
     private final List<AppEntry> allApps = new ArrayList<AppEntry>();
+    private final List<String> lastEffectiveQuickPkgs = new ArrayList<String>();
+    private volatile boolean loadingApps = false;
 
     // Dialer tab
     private TextView tvDialDisplay;
     private final StringBuilder dialBuf = new StringBuilder();
+
+    private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            loadAppsAsync();
+        }
+    };
+
+    private final BroadcastReceiver prefsReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            applyThemeColors();
+            renderQuickLaunch();
+            refreshMediaCard();
+        }
+    };
 
     private final Runnable clockTicker = new Runnable() {
         @Override
         public void run() {
             refreshHeaderAndClock();
             refreshHomeVolume();
+            refreshSleepBadge();
             handler.postDelayed(this, 2000);
         }
     };
@@ -89,7 +118,6 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         super.onCreate(savedInstanceState);
         applyImmersive();
 
-        // Start Global Dark Control Center overlay service
         try {
             startService(new Intent(this, ControlCenterService.class));
         } catch (Throwable ignored) {}
@@ -98,7 +126,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(UiKit.BG_OLED);
 
-        // 1. Custom Modern Top Status Bar (replaces 2016 Samsung bar)
+        // 1. Custom Modern Top Status Bar
         root.addView(buildTopBar());
 
         // 2. Main Tab Area
@@ -119,7 +147,27 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         root.addView(buildBottomNav());
 
         setContentView(root);
+
+        // Register dynamic package install/uninstall receiver
+        IntentFilter pkgFilter = new IntentFilter();
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        pkgFilter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        pkgFilter.addDataScheme("package");
+        registerReceiver(packageReceiver, pkgFilter);
+
+        registerReceiver(prefsReceiver, new IntentFilter(Prefs.ACTION_PREFS_CHANGED));
+
+        applyThemeColors();
         loadAppsAsync();
+    }
+
+    @Override
+    protected void onDestroy() {
+        try { unregisterReceiver(packageReceiver); } catch (Throwable ignored) {}
+        try { unregisterReceiver(prefsReceiver); } catch (Throwable ignored) {}
+        super.onDestroy();
     }
 
     @Override
@@ -127,9 +175,13 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         super.onResume();
         applyImmersive();
         ShellNotificationService.addListener(this);
+        applyThemeColors();
         refreshHeaderAndClock();
         refreshMediaCard();
         refreshHomeVolume();
+        refreshSleepBadge();
+        // Always refresh installed app list on resume so ADB/Settings uninstalls vanish immediately
+        loadAppsAsync();
         handler.removeCallbacks(clockTicker);
         handler.post(clockTicker);
     }
@@ -169,17 +221,28 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         } catch (Throwable ignored) {}
     }
 
+    private void applyThemeColors() {
+        int acc = UiKit.accent(this);
+        int accBg = UiKit.accentBg(this);
+        if (tvHeroDate != null) tvHeroDate.setTextColor(acc);
+        if (artWrap != null) artWrap.setBackground(UiKit.rounded(this, accBg, 16));
+        if (ivArtFallback != null) ivArtFallback.setImageDrawable(Icons.of(this, Icons.MUSIC, acc, 26));
+        if (btnPlayPause != null) btnPlayPause.setBackground(UiKit.ripplePill(this, acc));
+        styleNav(navHome, currentTab == 0);
+        styleNav(navApps, currentTab == 1);
+        styleNav(navPhone, currentTab == 2);
+    }
+
     private View buildTopBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(UiKit.BG_OLED);
-        bar.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 10), UiKit.dp(this, 16), UiKit.dp(this, 6));
+        bar.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 10), UiKit.dp(this, 16), UiKit.dp(this, 4));
 
         tvTopTime = UiKit.label(this, "12:00", 13, UiKit.TEXT_PRIMARY, true);
         bar.addView(tvTopTime);
 
-        // Center spacer (ControlCenterService renders the single sleek top pill)
         View centerSpacer = new View(this);
         bar.addView(centerSpacer, new LinearLayout.LayoutParams(0, UiKit.dp(this, 18), 1f));
 
@@ -204,7 +267,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
                 if (ev.getAction() == MotionEvent.ACTION_DOWN) {
                     startY = ev.getRawY();
                 } else if (ev.getAction() == MotionEvent.ACTION_MOVE) {
-                    if (ev.getRawY() - startY > UiKit.dp(MainActivity.this, 16)) {
+                    if (ev.getRawY() - startY > UiKit.dp(MainActivity.this, 14)) {
                         ControlCenterService.open(MainActivity.this);
                         return true;
                     }
@@ -221,31 +284,48 @@ public class MainActivity extends Activity implements ShellNotificationService.L
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        int pad = UiKit.dp(this, 16);
-        col.setPadding(pad, UiKit.dp(this, 6), pad, UiKit.dp(this, 10));
+        int pad = UiKit.dp(this, 14);
+        col.setPadding(pad, UiKit.dp(this, 2), pad, UiKit.dp(this, 8));
 
-        // --- Hero Clock ---
-        tvHeroClock = UiKit.label(this, "12:00", 46, UiKit.TEXT_PRIMARY, false);
+        // --- Compact Hero Clock + Date + Sleep Badge ---
+        LinearLayout heroRow = new LinearLayout(this);
+        heroRow.setOrientation(LinearLayout.HORIZONTAL);
+        heroRow.setGravity(Gravity.BOTTOM);
+
+        LinearLayout heroLeft = new LinearLayout(this);
+        heroLeft.setOrientation(LinearLayout.VERTICAL);
+        tvHeroClock = UiKit.label(this, "12:00", 38, UiKit.TEXT_PRIMARY, false);
         tvHeroClock.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
-        tvHeroDate = UiKit.label(this, "Friday, Dec 25", 13, UiKit.ACCENT, true);
-        col.addView(tvHeroClock);
-        col.addView(tvHeroDate);
+        tvHeroDate = UiKit.label(this, "Friday, Dec 25", 12, UiKit.accent(this), true);
+        heroLeft.addView(tvHeroClock);
+        heroLeft.addView(tvHeroDate);
+        heroRow.addView(heroLeft, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        tvSleepBadge = UiKit.label(this, "", 10, UiKit.accentOn(this), true);
+        tvSleepBadge.setBackground(UiKit.pill(this, UiKit.accentBg(this)));
+        tvSleepBadge.setPadding(UiKit.dp(this, 8), UiKit.dp(this, 4), UiKit.dp(this, 8), UiKit.dp(this, 4));
+        tvSleepBadge.setVisibility(View.GONE);
+        tvSleepBadge.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { ControlCenterService.open(MainActivity.this); }
+        });
+        heroRow.addView(tvSleepBadge);
+        col.addView(heroRow);
 
         // --- Live Now-Playing Music Card ---
         LinearLayout mediaCard = new LinearLayout(this);
         mediaCard.setOrientation(LinearLayout.VERTICAL);
-        mediaCard.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 14), UiKit.dp(this, 14), UiKit.dp(this, 14));
-        mediaCard.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 24));
+        mediaCard.setPadding(UiKit.dp(this, 12), UiKit.dp(this, 12), UiKit.dp(this, 12), UiKit.dp(this, 12));
+        mediaCard.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 22));
         LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        mcLp.topMargin = UiKit.dp(this, 14);
+        mcLp.topMargin = UiKit.dp(this, 10);
 
         LinearLayout mTop = new LinearLayout(this);
         mTop.setOrientation(LinearLayout.HORIZONTAL);
         mTop.setGravity(Gravity.CENTER_VERTICAL);
 
-        FrameLayout artWrap = new FrameLayout(this);
-        artWrap.setBackground(UiKit.rounded(this, UiKit.ACCENT_BG, 16));
+        artWrap = new FrameLayout(this);
+        artWrap.setBackground(UiKit.rounded(this, UiKit.accentBg(this), 16));
         artWrap.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
@@ -257,23 +337,23 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         ivArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
         ivArtFallback = new ImageView(this);
         ivArtFallback.setScaleType(ImageView.ScaleType.CENTER);
-        ivArtFallback.setImageDrawable(Icons.of(this, Icons.MUSIC, UiKit.ACCENT, 26));
+        ivArtFallback.setImageDrawable(Icons.of(this, Icons.MUSIC, UiKit.accent(this), 26));
         artWrap.addView(ivArt, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         artWrap.addView(ivArtFallback, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        mTop.addView(artWrap, new LinearLayout.LayoutParams(UiKit.dp(this, 56), UiKit.dp(this, 56)));
+        mTop.addView(artWrap, new LinearLayout.LayoutParams(UiKit.dp(this, 54), UiKit.dp(this, 54)));
 
         LinearLayout mMeta = new LinearLayout(this);
         mMeta.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams mmLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         mmLp.leftMargin = UiKit.dp(this, 12);
 
-        tvTrackApp = UiKit.label(this, "NOW PLAYING", 10, UiKit.MINT, true);
+        tvTrackApp = UiKit.label(this, "MUSIC DECK", 10, UiKit.MINT, true);
         tvTrackTitle = UiKit.label(this, "Ready for music", 15, UiKit.TEXT_PRIMARY, true);
         tvTrackTitle.setSingleLine(true);
         tvTrackTitle.setEllipsize(TextUtils.TruncateAt.END);
-        tvTrackArtist = UiKit.label(this, "Tap PipePipe or Harmony below", 12, UiKit.TEXT_SECONDARY, false);
+        tvTrackArtist = UiKit.label(this, "Tap YMusic or NewPipe below", 12, UiKit.TEXT_SECONDARY, false);
         tvTrackArtist.setSingleLine(true);
         tvTrackArtist.setEllipsize(TextUtils.TruncateAt.END);
         mMeta.addView(tvTrackApp);
@@ -305,11 +385,11 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         controls.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams ctrlLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        ctrlLp.topMargin = UiKit.dp(this, 12);
+        ctrlLp.topMargin = UiKit.dp(this, 10);
 
-        ImageView btnPrev = makeIconMediaBtn(Icons.PREV, UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 46, 42, 20);
-        btnPlayPause = makeIconMediaBtn(Icons.PLAY, UiKit.ACCENT, 0xFF0A0614, 76, 44, 22);
-        ImageView btnNext = makeIconMediaBtn(Icons.NEXT, UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 46, 42, 20);
+        ImageView btnPrev = makeIconMediaBtn(Icons.PREV, UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 46, 40, 20);
+        btnPlayPause = makeIconMediaBtn(Icons.PLAY, UiKit.accent(this), 0xFF0A0614, 74, 42, 22);
+        ImageView btnNext = makeIconMediaBtn(Icons.NEXT, UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 46, 40, 20);
 
         btnPrev.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { ShellNotificationService.prev(MainActivity.this); }
@@ -322,7 +402,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         });
 
         controls.addView(btnPrev);
-        LinearLayout.LayoutParams ppLp = new LinearLayout.LayoutParams(UiKit.dp(this, 76), UiKit.dp(this, 44));
+        LinearLayout.LayoutParams ppLp = new LinearLayout.LayoutParams(UiKit.dp(this, 74), UiKit.dp(this, 42));
         ppLp.leftMargin = UiKit.dp(this, 14);
         ppLp.rightMargin = UiKit.dp(this, 14);
         controls.addView(btnPlayPause, ppLp);
@@ -330,18 +410,18 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         mediaCard.addView(controls, ctrlLp);
         col.addView(mediaCard, mcLp);
 
-        // --- Inline Volume Control Pill (replaces broken volume keys on Home!) ---
+        // --- Inline Volume Control Pill ---
         LinearLayout volCard = new LinearLayout(this);
         volCard.setOrientation(LinearLayout.HORIZONTAL);
         volCard.setGravity(Gravity.CENTER_VERTICAL);
-        volCard.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 8), UiKit.dp(this, 12), UiKit.dp(this, 8));
-        volCard.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 20));
+        volCard.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 7), UiKit.dp(this, 12), UiKit.dp(this, 7));
+        volCard.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 18));
         LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        vcLp.topMargin = UiKit.dp(this, 10);
+        vcLp.topMargin = UiKit.dp(this, 8);
 
-        TextView btnMinus = makeMediaBtn("−", UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 34, 34);
-        TextView btnPlus = makeMediaBtn("+", UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 34, 34);
+        TextView btnMinus = makeMediaBtn("−", UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 32, 32);
+        TextView btnPlus = makeMediaBtn("+", UiKit.SURFACE_ELEV, UiKit.TEXT_PRIMARY, 32, 32);
         sbHomeVol = new SeekBar(this);
         UiKit.styleSeekBar(this, sbHomeVol, UiKit.MINT);
         sbHomeVol.setMax(SystemController.getMediaMaxVolume(this));
@@ -383,13 +463,18 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         volCard.addView(tvHomeVolPct, pctLp);
         col.addView(volCard, vcLp);
 
-        // --- Quick Launch Music & Utility Grid ---
+        // --- Quick Launch Header ---
+        LinearLayout qRow = new LinearLayout(this);
+        qRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView qHeader = UiKit.label(this, "QUICK LAUNCH", 10, UiKit.TEXT_MUTED, true);
+        TextView qHint = UiKit.label(this, "Hold app to pin", 10, UiKit.TEXT_MUTED, false);
+        qRow.addView(qHeader, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        qRow.addView(qHint);
         LinearLayout.LayoutParams qhLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        qhLp.topMargin = UiKit.dp(this, 14);
-        qhLp.bottomMargin = UiKit.dp(this, 8);
-        col.addView(qHeader, qhLp);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        qhLp.topMargin = UiKit.dp(this, 10);
+        qhLp.bottomMargin = UiKit.dp(this, 6);
+        col.addView(qRow, qhLp);
 
         quickAppsContainer = new LinearLayout(this);
         quickAppsContainer.setOrientation(LinearLayout.VERTICAL);
@@ -406,10 +491,10 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         wrap.setPadding(pad, UiKit.dp(this, 8), pad, UiKit.dp(this, 6));
 
         etSearch = new EditText(this);
-        etSearch.setHint("Search apps...");
+        etSearch.setHint("Search apps (hold any app for options)...");
         etSearch.setHintTextColor(UiKit.TEXT_MUTED);
         etSearch.setTextColor(UiKit.TEXT_PRIMARY);
-        etSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        etSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         etSearch.setSingleLine(true);
         etSearch.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 18));
         etSearch.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 10), UiKit.dp(this, 14), UiKit.dp(this, 10));
@@ -444,7 +529,6 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         int pad = UiKit.dp(this, 18);
         wrap.setPadding(pad, UiKit.dp(this, 12), pad, UiKit.dp(this, 12));
 
-        // Number Display Card
         LinearLayout dispRow = new LinearLayout(this);
         dispRow.setOrientation(LinearLayout.HORIZONTAL);
         dispRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -484,7 +568,6 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         dispLp.bottomMargin = UiKit.dp(this, 14);
         wrap.addView(dispRow, dispLp);
 
-        // 4x3 Numeric Keypad
         final String[][] keys = {
                 {"1", ""}, {"2", "ABC"}, {"3", "DEF"},
                 {"4", "GHI"}, {"5", "JKL"}, {"6", "MNO"},
@@ -502,7 +585,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
                 LinearLayout key = new LinearLayout(this);
                 key.setOrientation(LinearLayout.VERTICAL);
                 key.setGravity(Gravity.CENTER);
-                key.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 18));
+                key.setBackground(UiKit.rippleCard(this, UiKit.SURFACE, UiKit.BORDER, 18));
 
                 TextView d = UiKit.label(this, digit, 22, UiKit.TEXT_PRIMARY, true);
                 d.setGravity(Gravity.CENTER);
@@ -545,7 +628,6 @@ public class MainActivity extends Activity implements ShellNotificationService.L
             wrap.addView(row, rlp);
         }
 
-        // Action Row: Contacts + Big Mint Call Pill
         LinearLayout actRow = new LinearLayout(this);
         actRow.setOrientation(LinearLayout.HORIZONTAL);
         actRow.setGravity(Gravity.CENTER);
@@ -555,7 +637,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
 
         TextView btnContacts = UiKit.label(this, "Contacts", 13, UiKit.TEXT_PRIMARY, true);
         btnContacts.setGravity(Gravity.CENTER);
-        btnContacts.setBackground(UiKit.card(this, UiKit.SURFACE_ELEV, UiKit.BORDER, 24));
+        btnContacts.setBackground(UiKit.rippleCard(this, UiKit.SURFACE_ELEV, UiKit.BORDER, 24));
         btnContacts.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -573,7 +655,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         LinearLayout btnCall = new LinearLayout(this);
         btnCall.setOrientation(LinearLayout.HORIZONTAL);
         btnCall.setGravity(Gravity.CENTER);
-        btnCall.setBackground(UiKit.pill(this, UiKit.MINT));
+        btnCall.setBackground(UiKit.ripplePill(this, UiKit.MINT));
         ImageView callIco = new ImageView(this);
         callIco.setImageDrawable(Icons.of(this, Icons.PHONE, 0xFF042217, 18));
         LinearLayout.LayoutParams ciLp = new LinearLayout.LayoutParams(UiKit.dp(this, 18), UiKit.dp(this, 18));
@@ -585,18 +667,14 @@ public class MainActivity extends Activity implements ShellNotificationService.L
             public void onClick(View v) {
                 String num = dialBuf.toString().trim();
                 if (num.isEmpty()) {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_DIAL));
-                    } catch (Throwable ignored) {}
+                    try { startActivity(new Intent(Intent.ACTION_DIAL)); } catch (Throwable ignored) {}
                     return;
                 }
                 Uri uri = Uri.parse("tel:" + Uri.encode(num));
                 try {
                     startActivity(new Intent(Intent.ACTION_CALL, uri));
                 } catch (Throwable e) {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_DIAL, uri));
-                    } catch (Throwable ignored) {}
+                    try { startActivity(new Intent(Intent.ACTION_DIAL, uri)); } catch (Throwable ignored) {}
                 }
             }
         });
@@ -608,7 +686,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
     private View buildBottomNav() {
         FrameLayout outer = new FrameLayout(this);
         outer.setBackgroundColor(UiKit.BG_OLED);
-        outer.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 6), UiKit.dp(this, 16), UiKit.dp(this, 10));
+        outer.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 4), UiKit.dp(this, 16), UiKit.dp(this, 8));
 
         LinearLayout pill = new LinearLayout(this);
         pill.setOrientation(LinearLayout.HORIZONTAL);
@@ -619,9 +697,9 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         navApps = makeNavItem("Apps", 1);
         navPhone = makeNavItem("Phone", 2);
 
-        pill.addView(navHome, new LinearLayout.LayoutParams(0, UiKit.dp(this, 38), 1f));
-        pill.addView(navApps, new LinearLayout.LayoutParams(0, UiKit.dp(this, 38), 1f));
-        pill.addView(navPhone, new LinearLayout.LayoutParams(0, UiKit.dp(this, 38), 1f));
+        pill.addView(navHome, new LinearLayout.LayoutParams(0, UiKit.dp(this, 36), 1f));
+        pill.addView(navApps, new LinearLayout.LayoutParams(0, UiKit.dp(this, 36), 1f));
+        pill.addView(navPhone, new LinearLayout.LayoutParams(0, UiKit.dp(this, 36), 1f));
 
         outer.addView(pill, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
@@ -640,21 +718,26 @@ public class MainActivity extends Activity implements ShellNotificationService.L
 
     private void selectTab(int idx) {
         currentTab = idx;
+        View target = idx == 0 ? homeView : (idx == 1 ? appsView : dialerView);
         homeView.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
         appsView.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
         dialerView.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
-
+        if (target != null) {
+            target.setAlpha(0.6f);
+            target.animate().alpha(1f).setDuration(140).start();
+        }
         styleNav(navHome, idx == 0);
         styleNav(navApps, idx == 1);
         styleNav(navPhone, idx == 2);
     }
 
     private void styleNav(TextView tv, boolean active) {
+        if (tv == null) return;
         if (active) {
-            tv.setBackground(UiKit.pill(this, UiKit.ACCENT_BG));
-            tv.setTextColor(UiKit.ACCENT_ON);
+            tv.setBackground(UiKit.ripplePill(this, UiKit.accentBg(this)));
+            tv.setTextColor(UiKit.accentOn(this));
         } else {
-            tv.setBackgroundColor(Color.TRANSPARENT);
+            tv.setBackground(UiKit.ripplePill(this, Color.TRANSPARENT));
             tv.setTextColor(UiKit.TEXT_SECONDARY);
         }
     }
@@ -677,6 +760,20 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         tvTopBattery.setText((SystemController.isCharging(this) ? "CHG " : "") + pct + "%");
     }
 
+    private void refreshSleepBadge() {
+        if (tvSleepBadge == null) return;
+        long end = Prefs.getSleepEndMs(this);
+        long rem = end > 0 ? end - System.currentTimeMillis() : 0;
+        if (rem > 0) {
+            tvSleepBadge.setText("SLEEP " + ((rem + 59999L) / 60000L) + "m");
+            tvSleepBadge.setTextColor(UiKit.accentOn(this));
+            tvSleepBadge.setBackground(UiKit.pill(this, UiKit.accentBg(this)));
+            tvSleepBadge.setVisibility(View.VISIBLE);
+        } else {
+            tvSleepBadge.setVisibility(View.GONE);
+        }
+    }
+
     private void refreshHomeVolume() {
         int cur = SystemController.getMediaVolume(this);
         int max = SystemController.getMediaMaxVolume(this);
@@ -690,7 +787,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         if (m.active && !m.title.isEmpty()) {
             tvTrackApp.setText((m.playing ? "● PLAYING" : "● PAUSED")
                     + (!m.appName.isEmpty() ? "  •  " + m.appName.toUpperCase(Locale.US) : ""));
-            tvTrackApp.setTextColor(m.playing ? UiKit.MINT : UiKit.ACCENT);
+            tvTrackApp.setTextColor(m.playing ? UiKit.MINT : UiKit.accent(this));
             tvTrackTitle.setText(m.title);
             tvTrackArtist.setText(!m.artist.isEmpty() ? m.artist : "Tap to open player");
             btnPlayPause.setImageDrawable(Icons.of(this, m.playing ? Icons.PAUSE : Icons.PLAY, 0xFF0A0614, 22));
@@ -714,70 +811,111 @@ public class MainActivity extends Activity implements ShellNotificationService.L
     }
 
     private void loadAppsAsync() {
+        if (loadingApps) return;
+        loadingApps = true;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                PackageManager pm = getPackageManager();
-                Intent i = new Intent(Intent.ACTION_MAIN);
-                i.addCategory(Intent.CATEGORY_LAUNCHER);
-                List<ResolveInfo> resolved = pm.queryIntentActivities(i, 0);
-                final List<AppEntry> loaded = new ArrayList<AppEntry>();
-                if (resolved != null) {
-                    for (ResolveInfo ri : resolved) {
-                        String pkg = ri.activityInfo.packageName;
-                        if (getPackageName().equals(pkg)) continue;
-                        AppEntry e = new AppEntry();
-                        e.packageName = pkg;
-                        CharSequence lbl = ri.loadLabel(pm);
-                        e.label = lbl != null ? lbl.toString() : pkg;
-                        try {
-                            e.icon = ri.loadIcon(pm);
-                        } catch (Throwable ignored) {}
-                        loaded.add(e);
+                try {
+                    PackageManager pm = getPackageManager();
+                    Intent i = new Intent(Intent.ACTION_MAIN);
+                    i.addCategory(Intent.CATEGORY_LAUNCHER);
+                    List<ResolveInfo> resolved = pm.queryIntentActivities(i, 0);
+                    final List<AppEntry> loaded = new ArrayList<AppEntry>();
+                    final Set<String> seen = new HashSet<String>();
+                    if (resolved != null) {
+                        for (ResolveInfo ri : resolved) {
+                            if (ri.activityInfo == null) continue;
+                            String pkg = ri.activityInfo.packageName;
+                            if (getPackageName().equals(pkg) || seen.contains(pkg)) continue;
+                            seen.add(pkg);
+                            AppEntry e = new AppEntry();
+                            e.packageName = pkg;
+                            CharSequence lbl = ri.loadLabel(pm);
+                            e.label = lbl != null ? lbl.toString() : pkg;
+                            try {
+                                e.icon = ri.loadIcon(pm);
+                            } catch (Throwable ignored) {}
+                            loaded.add(e);
+                        }
                     }
+                    Collections.sort(loaded, new Comparator<AppEntry>() {
+                        @Override
+                        public int compare(AppEntry a, AppEntry b) {
+                            return a.label.compareToIgnoreCase(b.label);
+                        }
+                    });
+
+                    // Auto-prune uninstalled packages from saved custom pins
+                    if (Prefs.hasCustomPins(MainActivity.this)) {
+                        List<String> pins = Prefs.getPinnedPackages(MainActivity.this);
+                        List<String> pruned = new ArrayList<String>();
+                        for (String p : pins) {
+                            if (seen.contains(p)) pruned.add(p);
+                        }
+                        if (pruned.size() != pins.size()) {
+                            Prefs.savePinnedPackages(MainActivity.this, pruned);
+                        }
+                    }
+
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            allApps.clear();
+                            allApps.addAll(loaded);
+                            renderQuickLaunch();
+                            String q = etSearch != null && etSearch.getText() != null
+                                    ? etSearch.getText().toString() : "";
+                            renderAppList(q);
+                            loadingApps = false;
+                        }
+                    });
+                } catch (Throwable e) {
+                    loadingApps = false;
                 }
-                Collections.sort(loaded, new Comparator<AppEntry>() {
-                    @Override
-                    public int compare(AppEntry a, AppEntry b) {
-                        return a.label.compareToIgnoreCase(b.label);
-                    }
-                });
-                handler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        allApps.clear();
-                        allApps.addAll(loaded);
-                        renderQuickLaunch();
-                        renderAppList("");
-                    }
-                });
             }
         }).start();
     }
 
     private void renderQuickLaunch() {
         quickAppsContainer.removeAllViews();
-        String[] preferred = {
-                "com.kapp.youtube.final",
-                "InfinityLoop1309.NewPipeEnhanced",
-                "com.anandnet.harmonymusic",
-                "org.schabi.newpipe",
-                "com.sec.android.app.fm",
-                "com.android.settings"
-        };
+        lastEffectiveQuickPkgs.clear();
+
         List<AppEntry> picks = new ArrayList<AppEntry>();
-        for (String pkg : preferred) {
+        if (Prefs.hasCustomPins(this)) {
+            for (String pkg : Prefs.getPinnedPackages(this)) {
+                AppEntry found = findApp(pkg);
+                if (found != null && !picks.contains(found)) picks.add(found);
+            }
+        } else {
+            String[] defaults = {
+                    "com.kapp.youtube.final",
+                    "InfinityLoop1309.NewPipeEnhanced",
+                    "com.anandnet.harmonymusic",
+                    "org.schabi.newpipe",
+                    "com.sec.android.app.fm",
+                    "com.android.settings"
+            };
+            for (String pkg : defaults) {
+                AppEntry found = findApp(pkg);
+                if (found != null && !picks.contains(found)) picks.add(found);
+            }
             for (AppEntry e : allApps) {
-                if (pkg.equals(e.packageName)) {
-                    picks.add(e);
-                    break;
-                }
+                if (picks.size() >= 6) break;
+                if (!picks.contains(e)) picks.add(e);
             }
         }
-        // Fill up to 6 if fewer found
-        for (AppEntry e : allApps) {
-            if (picks.size() >= 6) break;
-            if (!picks.contains(e)) picks.add(e);
+
+        for (AppEntry e : picks) {
+            lastEffectiveQuickPkgs.add(e.packageName);
+        }
+
+        if (picks.isEmpty()) {
+            TextView empty = UiKit.label(this, "Hold any app in Apps tab to pin here", 12, UiKit.TEXT_MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 12));
+            quickAppsContainer.addView(empty);
+            return;
         }
 
         for (int idx = 0; idx < picks.size(); idx += 2) {
@@ -799,21 +937,28 @@ public class MainActivity extends Activity implements ShellNotificationService.L
             }
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            rowLp.bottomMargin = UiKit.dp(this, 8);
+            rowLp.bottomMargin = UiKit.dp(this, 7);
             quickAppsContainer.addView(row, rowLp);
         }
+    }
+
+    private AppEntry findApp(String pkg) {
+        for (AppEntry e : allApps) {
+            if (pkg.equals(e.packageName)) return e;
+        }
+        return null;
     }
 
     private View makeQuickTile(final AppEntry entry) {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.HORIZONTAL);
         tile.setGravity(Gravity.CENTER_VERTICAL);
-        tile.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 10), UiKit.dp(this, 10), UiKit.dp(this, 10));
-        tile.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 18));
+        tile.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 9), UiKit.dp(this, 10), UiKit.dp(this, 9));
+        tile.setBackground(UiKit.rippleCard(this, UiKit.SURFACE, UiKit.BORDER, 16));
 
         ImageView iv = new ImageView(this);
         if (entry.icon != null) iv.setImageDrawable(entry.icon);
-        tile.addView(iv, new LinearLayout.LayoutParams(UiKit.dp(this, 26), UiKit.dp(this, 26)));
+        tile.addView(iv, new LinearLayout.LayoutParams(UiKit.dp(this, 24), UiKit.dp(this, 24)));
 
         TextView lbl = UiKit.label(this, entry.label, 12, UiKit.TEXT_PRIMARY, true);
         lbl.setSingleLine(true);
@@ -824,6 +969,12 @@ public class MainActivity extends Activity implements ShellNotificationService.L
 
         tile.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { launchPackage(entry.packageName); }
+        });
+        tile.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                showAppOptionsDialog(entry);
+                return true;
+            }
         });
         return tile;
     }
@@ -837,7 +988,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(UiKit.dp(this, 12), UiKit.dp(this, 10), UiKit.dp(this, 12), UiKit.dp(this, 10));
-            row.setBackground(UiKit.card(this, UiKit.SURFACE, UiKit.BORDER, 16));
+            row.setBackground(UiKit.rippleCard(this, UiKit.SURFACE, UiKit.BORDER, 16));
 
             ImageView iv = new ImageView(this);
             if (entry.icon != null) iv.setImageDrawable(entry.icon);
@@ -850,8 +1001,21 @@ public class MainActivity extends Activity implements ShellNotificationService.L
             llp.leftMargin = UiKit.dp(this, 12);
             row.addView(lbl, llp);
 
+            if (lastEffectiveQuickPkgs.contains(entry.packageName)) {
+                TextView badge = UiKit.label(this, "PINNED", 9, UiKit.accentOn(this), true);
+                badge.setBackground(UiKit.pill(this, UiKit.accentBg(this)));
+                badge.setPadding(UiKit.dp(this, 7), UiKit.dp(this, 3), UiKit.dp(this, 7), UiKit.dp(this, 3));
+                row.addView(badge);
+            }
+
             row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { launchPackage(entry.packageName); }
+            });
+            row.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    showAppOptionsDialog(entry);
+                    return true;
+                }
             });
 
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
@@ -861,14 +1025,100 @@ public class MainActivity extends Activity implements ShellNotificationService.L
         }
     }
 
+    private void showAppOptionsDialog(final AppEntry entry) {
+        final Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(UiKit.dp(this, 18), UiKit.dp(this, 18), UiKit.dp(this, 18), UiKit.dp(this, 14));
+        box.setBackground(UiKit.card(this, UiKit.SURFACE_ELEV, UiKit.BORDER, 22));
+
+        TextView title = UiKit.label(this, entry.label, 16, UiKit.TEXT_PRIMARY, true);
+        TextView pkgTv = UiKit.label(this, entry.packageName, 10, UiKit.TEXT_MUTED, false);
+        box.addView(title);
+        box.addView(pkgTv);
+
+        boolean pinned = lastEffectiveQuickPkgs.contains(entry.packageName);
+        TextView btnPin = makeDialogAction(pinned ? "Unpin from Home" : "Pin to Home", UiKit.accent(this));
+        btnPin.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Prefs.togglePin(MainActivity.this, entry.packageName, lastEffectiveQuickPkgs);
+                dlg.dismiss();
+                renderQuickLaunch();
+                String q = etSearch != null && etSearch.getText() != null ? etSearch.getText().toString() : "";
+                renderAppList(q);
+            }
+        });
+
+        TextView btnInfo = makeDialogAction("App Info", UiKit.TEXT_PRIMARY);
+        btnInfo.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                try {
+                    Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + entry.packageName));
+                    startActivity(i);
+                } catch (Throwable ignored) {}
+            }
+        });
+
+        TextView btnUninstall = makeDialogAction("Uninstall", UiKit.CORAL);
+        btnUninstall.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                try {
+                    Intent i = new Intent(Intent.ACTION_DELETE,
+                            Uri.parse("package:" + entry.packageName));
+                    startActivity(i);
+                } catch (Throwable ignored) {}
+            }
+        });
+
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                UiKit.dp(this, 240), LinearLayout.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = UiKit.dp(this, 10);
+        box.addView(btnPin, alp);
+        box.addView(btnInfo, copyLp(alp));
+        box.addView(btnUninstall, copyLp(alp));
+
+        dlg.setContentView(box);
+        dlg.show();
+    }
+
+    private TextView makeDialogAction(String text, int color) {
+        TextView tv = UiKit.label(this, text, 13, color, true);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 11), UiKit.dp(this, 14), UiKit.dp(this, 11));
+        tv.setBackground(UiKit.rippleCard(this, UiKit.SURFACE, UiKit.BORDER, 14));
+        return tv;
+    }
+
+    private LinearLayout.LayoutParams copyLp(LinearLayout.LayoutParams src) {
+        LinearLayout.LayoutParams dst = new LinearLayout.LayoutParams(src.width, src.height, src.weight);
+        dst.setMargins(src.leftMargin, src.topMargin, src.rightMargin, src.bottomMargin);
+        return dst;
+    }
+
     private void launchPackage(String pkg) {
         try {
             Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(launch);
+            } else {
+                // App was uninstalled — refresh immediately!
+                loadAppsAsync();
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            loadAppsAsync();
+        }
     }
 
     private void launchFirstInstalled(String[] pkgs) {
@@ -885,7 +1135,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
     private ImageView makeIconMediaBtn(int iconType, int bg, int fg, int wDp, int hDp, int iconDp) {
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER);
-        iv.setBackground(UiKit.pill(this, bg));
+        iv.setBackground(UiKit.ripplePill(this, bg));
         iv.setImageDrawable(Icons.of(this, iconType, fg, iconDp));
         iv.setLayoutParams(new LinearLayout.LayoutParams(UiKit.dp(this, wDp), UiKit.dp(this, hDp)));
         return iv;
@@ -894,7 +1144,7 @@ public class MainActivity extends Activity implements ShellNotificationService.L
     private TextView makeMediaBtn(String glyph, int bg, int fg, int wDp, int hDp) {
         TextView b = UiKit.label(this, glyph, 17, fg, true);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(UiKit.pill(this, bg));
+        b.setBackground(UiKit.ripplePill(this, bg));
         b.setLayoutParams(new LinearLayout.LayoutParams(UiKit.dp(this, wDp), UiKit.dp(this, hDp)));
         return b;
     }

@@ -105,6 +105,17 @@ public class ShellNotificationService extends NotificationListenerService {
         return instance != null;
     }
 
+    public static void pauseOnly(Context ctx) {
+        ShellNotificationService svc = instance;
+        if (svc != null && svc.activeController != null) {
+            try {
+                svc.activeController.getTransportControls().pause();
+                return;
+            } catch (Throwable ignored) {}
+        }
+        SystemController.sendMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE);
+    }
+
     public static void playPause(Context ctx) {
         ShellNotificationService svc = instance;
         if (svc != null && svc.activeController != null) {
